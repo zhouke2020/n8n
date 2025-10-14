@@ -160,6 +160,7 @@ export class DataTableService {
 				: dto;
 			const result = await this.dataTableRowsRepository.getManyAndCount(
 				dataTableId,
+				columns,
 				transformedDto,
 				em,
 			);
@@ -478,6 +479,8 @@ export class DataTableService {
 
 		const fieldType = columnTypeToFieldType[columnType];
 		if (!fieldType) return cell;
+
+		if (columnType === 'json') return cell;
 
 		const validationResult = validateFieldType(key, cell, fieldType, {
 			strict: false, // Allow type coercion (e.g., string numbers to numbers)

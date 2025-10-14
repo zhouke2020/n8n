@@ -40,6 +40,53 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type QueryBuilder = SelectQueryBuilder<any>;
 
+function resolvePath(
+	ref: string,
+	dbType: DataSourceOptions['type'],
+	value: unknown,
+	path?: string,
+) {
+	if (path) {
+		if (dbType === 'postgres') {
+			const args = [ref, ...path.split('.').map((x) => `'${x}'`)];
+			const head = args.slice(0, -1).join('->');
+			const tail = args[args.length - 1];
+			const base = `${head}->>${tail}`;
+			if (typeof value === 'number') {
+				return `(${base})::numeric`;
+			}
+			if (value instanceof Date) {
+				return `(${base})::timestamp`;
+			}
+			if (typeof value === 'boolean') {
+				return `CAST(${base})::boolean`;
+			}
+
+			// by converting to text by default we end up with `true` for an equals NULL check
+			// both for cases where the key exists and is literally NULL and where it doesn't exist
+			return `(${base})::text`;
+		}
+		if (dbType === 'sqlite') {
+			const base = `json_extract(${ref}, '$.${path}')`;
+			if (typeof value === 'number') {
+				return `CAST(${base} as REAL)`;
+			}
+			if (value instanceof Date) {
+				return `CAST(${base} as DATE)`;
+			}
+			if (typeof value === 'boolean') {
+				return `CAST(${base} as BOOLEAN)`;
+			}
+			if (typeof value === 'string') {
+				return `CAST(${base} AS TEXT)`;
+			}
+			return base;
+		}
+		return;
+	}
+	return ref;
+}
+
 /**
  * Converts filter conditions to SQL WHERE clauses with parameters.
  *
@@ -55,13 +102,19 @@ type QueryBuilder = SelectQueryBuilder<any>;
 function getConditionAndParams(
 	filter: DataTableFilter['filters'][number],
 	index: number,
+	columns: DataTableColumn[],
 	dbType: DataSourceOptions['type'],
 	tableReference?: string,
 ): [string, Record<string, unknown>] {
 	const paramName = `filter_${index}`;
-	const columnRef = tableReference
-		? `${quoteIdentifier(tableReference, dbType)}.${quoteIdentifier(filter.columnName, dbType)}`
-		: quoteIdentifier(filter.columnName, dbType);
+	const columnRef = resolvePath(
+		tableReference
+			? `${quoteIdentifier(tableReference, dbType)}.${quoteIdentifier(filter.columnName, dbType)}`
+			: quoteIdentifier(filter.columnName, dbType),
+		dbType,
+		filter.value,
+		filter.path,
+	);
 
 	if (filter.value === null) {
 		switch (filter.condition) {
@@ -72,8 +125,11 @@ function getConditionAndParams(
 		}
 	}
 
-	// For filters, we let TypeORM handle date conversion through parameterized queries.
-	const value = filter.value;
+	// Find the column type to normalize the value consistently
+	const columnInfo = columns?.find((col) => col.name === filter.columnName);
+	const value = columnInfo
+		? normalizeValueForDatabase(filter.value, columnInfo?.type, dbType, filter.path)
+		: filter.value;
 
 	// Handle operators that map directly to SQL operators
 	const operators: Record<string, string> = {
@@ -337,7 +393,7 @@ export class DataTableRowsRepository {
 
 			const query = em.createQueryBuilder().update(table);
 			// Some DBs (like SQLite) don't allow using table aliases as column prefixes in UPDATE statements
-			this.applyFilters(query, filter, undefined);
+			this.applyFilters(query, columns, filter, undefined);
 			query.set(setData);
 
 			if (useReturning && returnData) {
@@ -439,7 +495,7 @@ export class DataTableRowsRepository {
 				// Just delete and return true
 				const query = em.createQueryBuilder().delete().from(table, 'dataTable');
 				if (filter) {
-					this.applyFilters(query, filter, undefined);
+					this.applyFilters(query, columns, filter, undefined);
 				}
 				await query.execute();
 
@@ -452,7 +508,7 @@ export class DataTableRowsRepository {
 				const selectQuery = em.createQueryBuilder().select('*').from(table, 'dataTable');
 
 				if (filter) {
-					this.applyFilters(selectQuery, filter, 'dataTable');
+					this.applyFilters(selectQuery, columns, filter, 'dataTable');
 				}
 
 				const rawRows = await selectQuery.getRawMany<DataTableRawRowReturn>();
@@ -476,7 +532,7 @@ export class DataTableRowsRepository {
 			}
 
 			if (filter) {
-				this.applyFilters(deleteQuery, filter, undefined);
+				this.applyFilters(deleteQuery, columns, filter, undefined);
 			}
 
 			const result = await deleteQuery.execute();
@@ -500,7 +556,7 @@ export class DataTableRowsRepository {
 			const table = toTableName(dataTableId);
 			const selectColumns = idsOnly ? 'id' : '*';
 			const selectQuery = em.createQueryBuilder().select(selectColumns).from(table, 'dataTable');
-			this.applyFilters(selectQuery, filter, 'dataTable');
+			this.applyFilters(selectQuery, columns, filter, 'dataTable');
 			const rawRows: DataTableRowsReturn = await selectQuery.getRawMany();
 
 			if (idsOnly) {
@@ -560,6 +616,7 @@ export class DataTableRowsRepository {
 
 	async getManyAndCount(
 		dataTableId: string,
+		columns: DataTableColumn[],
 		dto: ListDataTableContentQueryDto,
 		trx?: EntityManager,
 	) {
@@ -567,7 +624,7 @@ export class DataTableRowsRepository {
 			this.dataSource.manager,
 			trx,
 			async (em) => {
-				const [countQuery, query] = this.getManyQuery(dataTableId, dto, em);
+				const [countQuery, query] = this.getManyQuery(dataTableId, columns, dto, em);
 				const data: DataTableRowsReturn = await query.select('*').getRawMany();
 				const countResult = await countQuery.select('COUNT(*) as count').getRawOne<{
 					count: number | string | null;
@@ -618,6 +675,7 @@ export class DataTableRowsRepository {
 
 	private getManyQuery(
 		dataTableId: string,
+		columns: DataTableColumn[],
 		dto: ListDataTableContentQueryDto,
 		em: EntityManager,
 	): [QueryBuilder, QueryBuilder] {
@@ -626,7 +684,7 @@ export class DataTableRowsRepository {
 		const tableReference = 'dataTable';
 		query.from(toTableName(dataTableId), tableReference);
 		if (dto.filter) {
-			this.applyFilters(query, dto.filter, tableReference);
+			this.applyFilters(query, columns, dto.filter, tableReference);
 		}
 		const countQuery = query.clone().select('COUNT(*)');
 		this.applySorting(query, dto);
@@ -637,6 +695,7 @@ export class DataTableRowsRepository {
 
 	private applyFilters<T extends ObjectLiteral>(
 		query: SelectQueryBuilder<T> | UpdateQueryBuilder<T> | DeleteQueryBuilder<T>,
+		columns: DataTableColumn[],
 		filter: DataTableFilter,
 		tableReference?: string,
 	): void {
@@ -645,7 +704,7 @@ export class DataTableRowsRepository {
 
 		const dbType = this.dataSource.options.type;
 		const conditionsAndParams = filters.map((filter, i) =>
-			getConditionAndParams(filter, i, dbType, tableReference),
+			getConditionAndParams(filter, i, columns, dbType, tableReference),
 		);
 
 		if (conditionsAndParams.length === 1) {
